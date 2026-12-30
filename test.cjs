@@ -1,0 +1,96 @@
+'use strict'
+const assert=require('node:assert/strict')
+const { chromium }=require('playwright')
+const { zstdCompressSync }=require('node:zlib')
+const { pathToFileURL }=require('node:url')
+const path=require('node:path')
+const fs=require('node:fs')
+const app=path.resolve(__dirname,'index.html')
+const start=Date.now()
+const stamp=(before)=>new Date(start-before*60000).toISOString()
+const rec=(m,id,amt,hit,thread='F1')=>({timestamp:stamp(m),type:'token_usage_record',payload:{model:'sample-model',response_id:id,thread_id:thread,usage:{input_tokens:amt,cached_input_tokens:hit}}})
+const legacy=(m,sum=132000)=>({type:'event_msg',timestamp:stamp(m),payload:{type:'token_count',info:{total_token_usage:{total_tokens:sum},last_token_usage:{input_tokens:20000,cached_input_tokens:7000}}}})
+const archive=a=>Buffer.from(a.map(s=>JSON.stringify(s)).join('\r\n'))
+const records=[
+  {timestamp:stamp(8),type:'response_item',payload:{role:'user',content:'fictional-note-MV2'}},
+  rec(7,'a',51000,18000),rec(5,'b',60000,15000),rec(4,'c',80000,48000),
+  rec(4,'c',80000,48000),rec(2,'d',100000,80000),
+  rec(6,'other',500000,400000,'F2'),rec(1,'invalid',10,200),legacy(0)]
+async function run(){
+ const b=await chromium.launch({channel:process.env.CHROME_CHANNEL||'chrome',headless:true,args:['--disable-background-networking']})
+ try{
+  const ctx=await b.newContext({acceptDownloads:true,offline:true,serviceWorkers:'block'})
+  const p=await ctx.newPage()
+  const urls=[],errors=[]
+  p.on('request',r=>{if(!/^(?:file|blob|data):/.test(r.url()))urls.push(r.url())})
+  p.on('pageerror',err=>errors.push(err.message))
+  p.setDefaultTimeout(3500)
+  const text=id=>p.locator('#'+id).innerText()
+  const button=id=>p.locator('#'+id).click()
+  async function load(name,buffer){
+   await p.locator('#file').setInputFiles({name,buffer,mimeType:'application/octet-stream'})
+   await p.waitForFunction(()=>document.querySelector('#kind').innerText==='本地日志'||(document.querySelector('#status').textContent!==''&&!document.querySelector('#status').textContent.startsWith('本地解析中')))
+  }
+  await p.goto(pathToFileURL(app).href)
+  assert.equal(await text('volume'),'96,000')
+  assert.equal(await text('warm'),'3,230')
+  assert.equal(await text('cold'),'96,350')
+  assert.equal(await text('fresh'),'12,350')
+  for(const [name,data] of [['mock.jsonl',archive(records)],['mock.ndjson',archive(records)],['mock.jsonl.zst',zstdCompressSync(archive(records))]]){
+   await load(name,data)
+   assert.equal(await text('filelabel'),name)
+   assert.equal(await text('volume'),'100,000')
+   assert.equal(await text('warm'),'20,350')
+   assert.equal(await text('cold'),'100,350')
+   assert.equal(await text('local'),'40,350')
+   assert.match(await text('quality'),/移除重复 1 条/)
+   assert.match(await text('quality'),/跳过无效 1 条/)
+   assert.match(await text('quality'),/其他线程 1 条/)
+   assert.doesNotMatch(await p.locator('body').innerText(),/fictional-note-MV2/)
+   console.log('PASS',name)
+  }
+  await load('legacy.jsonl',archive([legacy(6),legacy(4)]))
+  assert.equal(await text('warm'),'13,350')
+  assert.equal(await text('local'),'—')
+  assert.match(await text('quality'),/移除重复 1 条/)
+  await load('broken.jsonl',Buffer.from('not json'))
+  assert.match(await text('status'),/未找到有效用量记录/)
+  assert.equal(await text('volume'),'—')
+  await load('future.jsonl',archive([rec(-25,'future',12,3)]))
+  assert.match(await text('advice'),/核对日志时间/)
+  await button('demo')
+  await p.locator('#next').fill('-1')
+  assert.match(await text('advice'),/检查输入数字/)
+  await button('reset')
+  assert.equal(await text('warm'),'3,230')
+  console.log('PASS legacy, invalid, future, reset')
+  await p.locator('#goal').fill('虚构项目 P-9，联络人 demo@example.net')
+  await p.locator('#todo').fill('回看 2 条测试用例')
+  await p.locator('#side').selectOption('unsure')
+  assert.equal(await p.locator('#download').isDisabled(),true)
+  await p.locator('#proof').fill('只读核对示例 77 的结果')
+  const d=p.waitForEvent('download')
+  await button('download')
+  const download=await d
+  const dest=await download.path()
+  const content=fs.readFileSync(dest,'utf8')
+  assert.match(content,/已遮盖/)
+  assert.match(content,/执行结果未知/)
+  assert.doesNotMatch(content,/demo@example|fictional-note-MV2|sample-model|mock\.jsonl/)
+  p.once('dialog',d=>d.accept())
+  await button('clear')
+  assert.equal(await p.locator('#goal').inputValue(),'')
+  assert.equal(await p.locator('#download').isDisabled(),true)
+  assert.equal(await text('volume'),'—')
+  for(const size of [1280,768,390]){
+   await p.setViewportSize({width:size,height:840})
+   const layout=await p.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)
+   assert.equal(layout,0)
+  }
+  console.log('PASS handoff required, masking, no dialogue in export, clear, 3 widths')
+  assert.deepEqual(errors,[])
+  assert.deepEqual(urls,[])
+  console.log('PASS no script errors, no outbound requests')
+ }finally{await b.close()}
+}
+run().catch(e=>{console.error(e);process.exitCode=1})
